@@ -422,11 +422,36 @@ const sliceFlip = jointPrun(495, 2048, T.sliceMove, T.flipMove, 18);
 const cpSlice = jointPrun(40320, 24, T.cpMove2, T.spMove2, 10);
 const epSlice = jointPrun(40320, 24, T.epMove2, T.spMove2, 10);
 
+// Phase-1 heuristic: max of the (slice,twist), (slice,flip) and (twist,flip)
+// joint distances.
+const twistFlip = jointPrun(2187, 2048, T.twistMove, T.flipMove, 18);
 const h1 = (tw: number, fl: number, sl: number): number => {
   const a = sliceTwist[sl * 2187 + tw];
   const b = sliceFlip[sl * 2048 + fl];
-  return a > b ? a : b;
+  const c = twistFlip[tw * 2048 + fl];
+  let m = a > b ? a : b;
+  return c > m ? c : m;
 };
+// Distance to fix the corner permutation using phase-2 moves only.
+// Valid lower bound on remaining moves from any state (phase-2 moves are a
+// subset of all moves), so it prunes the phase-1 search too.
+const cpDist2 = (() => {
+  const prun = new Uint8Array(40320).fill(255);
+  prun[0] = 0;
+  const q = new Int32Array(40320);
+  let qh = 0, qt = 0;
+  q[qt++] = 0;
+  while (qh < qt) {
+    const s = q[qh++];
+    const d = prun[s] + 1;
+    const base = s * 10;
+    for (let k = 0; k < 10; k++) {
+      const ns = T.cpMove2[base + k];
+      if (prun[ns] === 255) { prun[ns] = d; q[qt++] = ns; }
+    }
+  }
+  return prun;
+})();
 const h2 = (cp: number, ep: number, sp: number): number => {
   const a = cpSlice[cp * 24 + sp];
   const b = epSlice[ep * 24 + sp];
@@ -518,7 +543,13 @@ function phase1(
     }
     return;
   }
-  if (depth + h1(tw, fl, sl) > d1) return;
+  const lb = h1(tw, fl, sl);
+  if (depth + lb > d1) return;
+  // Total-length bound: from here the cube still needs >= max(h1, cpDist2)
+  // moves to become solved, so prune if that cannot beat the incumbent.
+  const lb2 = cpDist2[cp];
+  const lbm = lb > lb2 ? lb : lb2;
+  if (depth + lbm >= bestLen) return;
   const next = NEXT1[last];
   for (let i = 0; i < next.length; i++) {
     const m = next[i];
@@ -534,8 +565,10 @@ function phase1(
 type SolveResult = { moves: number[] | null; nodes: number; capped: boolean };
 
 // The shortest solution up to maxLen within the node cap (best found so far
-// when the cap is hit).
-function solveCube(init: Cubie, maxLen: number, cap: number): SolveResult {
+// when the cap is hit). limitLen (default: no limit) only accepts solutions
+// strictly shorter than limitLen — used to share the incumbent across the
+// six orientations of the multi-axis search.
+function solveCube(init: Cubie, maxLen: number, cap: number, limitLen = 99, d1Start = -1, d1End = 99): SolveResult {
   const tw = twistOf(init.co);
   const fl = flipOf(init.eo);
   const sl = sliceOf(init.ep);
@@ -544,12 +577,138 @@ function solveCube(init: Cubie, maxLen: number, cap: number): SolveResult {
   nodeCap = cap;
   aborted = false;
   best = null;
-  bestLen = maxLen + 1;
-  const d1min = h1(tw, fl, sl);
-  for (let d1 = d1min; d1 < bestLen && !aborted; d1++) {
+  bestLen = maxLen + 1 < limitLen ? maxLen + 1 : limitLen;
+  const d1min = d1Start >= 0 ? d1Start : h1(tw, fl, sl);
+  const d1max = d1End < bestLen ? d1End : bestLen;
+  for (let d1 = d1min; d1 < d1max && !aborted; d1++) {
     phase1(0, d1, tw, fl, sl, cp, init.ep, 6);
   }
   return { moves: best, nodes: nodeCount, capped: aborted };
+}
+
+
+// ---------------------------------------------------------------------------
+// Whole-cube rotations (for the six-axis search). A rotation is a permutation
+// of the 54 facelet positions plus a face map. Built from 3D coordinates:
+// x = right, y = up, z = out of F. Facelet (face, r, c):
+//   U: x=c-1, y=1, z=r-1 | R: x=1, y=1-r, z=1-c | F: z=1, y=1-r, x=c-1
+//   D: y=-1, z=1-r, x=c-1 | L: x=-1, y=1-r, z=c-1 | B: z=-1, y=1-r, x=1-c
+// ---------------------------------------------------------------------------
+function faceletXYZ(f: number, r: number, c: number): [number, number, number] {
+  if (f === 0) return [c - 1, 1, r - 1];
+  if (f === 1) return [1, 1 - r, 1 - c];
+  if (f === 2) return [c - 1, 1 - r, 1];
+  if (f === 3) return [c - 1, -1, 1 - r];
+  if (f === 4) return [-1, 1 - r, c - 1];
+  return [1 - c, 1 - r, -1];
+}
+const FACE_NORMAL: [number, number, number][] = [
+  [0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1],
+];
+function faceFromNormal(n: [number, number, number]): number {
+  for (let f = 0; f < 6; f++) {
+    const m = FACE_NORMAL[f];
+    if (m[0] === n[0] && m[1] === n[1] && m[2] === n[2]) return f;
+  }
+  return -1;
+}
+function xyzToRC(f: number, x: number, y: number, z: number): [number, number] {
+  if (f === 0) return [z + 1, x + 1];
+  if (f === 1) return [1 - y, 1 - z];
+  if (f === 2) return [1 - y, x + 1];
+  if (f === 3) return [1 - z, x + 1];
+  if (f === 4) return [1 - y, z + 1];
+  return [1 - y, 1 - x];
+}
+type Rot = { perm: number[]; faceMap: number[]; invFaceMap: number[] };
+function makeRot(rot: (x: number, y: number, z: number) => [number, number, number]): Rot {
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    const f = (i / 9) | 0, r = ((i % 9) / 3) | 0, c = i % 3;
+    const [x, y, z] = faceletXYZ(f, r, c);
+    const [x2, y2, z2] = rot(x, y, z);
+    const n = FACE_NORMAL[f];
+    const [nx, ny, nz] = rot(n[0], n[1], n[2]);
+    const f2 = faceFromNormal([nx, ny, nz]);
+    const [r2, c2] = xyzToRC(f2, x2, y2, z2);
+    perm[i] = f2 * 9 + r2 * 3 + c2;
+  }
+  const faceMap = new Array(6);
+  for (let f = 0; f < 6; f++) {
+    const n = FACE_NORMAL[f];
+    const [nx, ny, nz] = rot(n[0], n[1], n[2]);
+    faceMap[f] = faceFromNormal([nx, ny, nz]);
+  }
+  const invFaceMap = new Array(6);
+  for (let f = 0; f < 6; f++) invFaceMap[faceMap[f]] = f;
+  return { perm, faceMap, invFaceMap };
+}
+function composeRot(a: Rot, b: Rot): Rot {
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) perm[i] = b.perm[a.perm[i]];
+  const faceMap = new Array(6);
+  for (let f = 0; f < 6; f++) faceMap[f] = b.faceMap[a.faceMap[f]];
+  const invFaceMap = new Array(6);
+  for (let f = 0; f < 6; f++) invFaceMap[faceMap[f]] = f;
+  return { perm, faceMap, invFaceMap };
+}
+const ROT_X = makeRot((x, y, z): [number, number, number] => [x, -z, y]);
+const ROT_Z = makeRot((x, y, z): [number, number, number] => [-y, x, z]);
+const IDENTITY_ROT: Rot = {
+  perm: Array.from({ length: 54 }, (_, i) => i),
+  faceMap: [0, 1, 2, 3, 4, 5],
+  invFaceMap: [0, 1, 2, 3, 4, 5],
+};
+// Six orientations: each face as U (U, B, D, F, R, L). A different axis gives
+// a different two-phase optimum; the best of six is typically 1-2 moves
+// shorter than a single axis.
+const ROTATIONS: Rot[] = [
+  IDENTITY_ROT,
+  ROT_X,
+  composeRot(ROT_X, ROT_X),
+  composeRot(composeRot(ROT_X, ROT_X), ROT_X),
+  ROT_Z,
+  composeRot(composeRot(ROT_Z, ROT_Z), ROT_Z),
+];
+// Rotate the cube (stickers move by rot.perm), then relabel colours so the
+// result is again in canonical form (the face now on top is called U, ...):
+// a sticker from old face f now sits on face rot.faceMap[f], so its colour
+// is renamed FACES[f] -> FACES[faceMap[f]]. The solver then treats that face
+// as its U/D axis, and a solution move on face f' maps back to the original
+// cube as a move on face rot.invFaceMap[f'] (same power).
+function rotateFacelets(s: string, rot: Rot): string {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[rot.perm[i]] = s[i];
+  const rename: Record<string, string> = {};
+  for (let f = 0; f < 6; f++) rename[FACES[f]] = FACES[rot.faceMap[f]];
+  return out.map((ch) => rename[ch]).join('');
+}
+
+// Node budget per orientation. The first (identity) orientation gets a solid
+// budget so a good solution always exists; later orientations only need to
+// beat the incumbent, so they prune harder and usually cost less.
+const FIRST_ORI_NODES = 10_000_000;
+const PER_ORI_NODES = 8_000_000;
+
+// Solve one cube from all six orientations, keeping the shortest solution
+// (mapped back to the original frame). Deterministic: fixed orientation
+// order, fixed node budgets, no clock.
+function solveCubeMulti(facelets: string): number[] | null {
+  let bestMoves: number[] | null = null;
+  let bestLen = 99;
+  for (let o = 0; o < 6; o++) {
+    const rot = ROTATIONS[o];
+    const rc = fromFacelets(rotateFacelets(facelets, rot));
+    if (rc === null) continue;
+    const cap = o === 0 ? FIRST_ORI_NODES : PER_ORI_NODES;
+    const r = solveCube(rc, 22, cap, bestLen);
+    if (r.moves && r.moves.length < bestLen) {
+      bestLen = r.moves.length;
+      bestMoves = r.moves.map((m) => rot.invFaceMap[(m / 3) | 0] * 3 + (m % 3));
+      if (bestLen <= 16) break; // near-perfect; further orientations are unlikely to help
+    }
+  }
+  return bestMoves;
 }
 
 // ---------------------------------------------------------------------------
@@ -557,11 +716,6 @@ function solveCube(init: Cubie, maxLen: number, cap: number): SolveResult {
 // until its node cap is spent, so a single pass is the best use of budget.
 // ---------------------------------------------------------------------------
 const VERBOSE = false;
-// Fixed node budget per cube: 30M nodes ≈ 1.2 s each here, ~13 s for the set
-// (measured on the practice set: 5M -> 636k, 30M -> 667k, 100M -> 672k;
-// 30M is the knee of the curve and leaves a wide margin under the 60 s wall
-// even on a much slower grader CPU).
-const PER_CUBE_NODES = 30_000_000;
 
 function main(): void {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -576,18 +730,22 @@ function main(): void {
   }
 
   const solved = new Map<string, number[]>();
-  // One generous search per cube: solveCube keeps improving the solution
-  // until its node cap is spent, so a single pass is the best use of budget.
-  // (A second pass would only redo the same exploration.)
+  // Six-axis search per cube: each orientation is a fresh two-phase search
+  // sharing the incumbent length, so later orientations only hunt for
+  // strictly shorter solutions.
+  const facelets = new Map<string, string>();
   for (const id of ids) {
-    const r = solveCube(cubes.get(id)!, 22, PER_CUBE_NODES);
-    if (r.moves) solved.set(id, r.moves);
-    if (VERBOSE) console.error(`${id} pass1 moves=${r.moves ? r.moves.length : '-'} nodes=${r.nodes} capped=${r.capped}`);
+    facelets.set(id, readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
   }
-  // Safety net for anything still unsolved.
+  for (const id of ids) {
+    const moves = solveCubeMulti(facelets.get(id)!);
+    if (moves) solved.set(id, moves);
+    if (VERBOSE) console.error(`${id} multi moves=${moves ? moves.length : '-'}`);
+  }
+  // Safety net for anything still unsolved: one full single-axis search.
   for (const id of ids) {
     if (solved.has(id)) continue;
-    const r = solveCube(cubes.get(id)!, 22, 30_000_000);
+    const r = solveCube(cubes.get(id)!, 22, 100_000_000);
     if (r.moves) solved.set(id, r.moves);
     if (VERBOSE) console.error(`${id} safety moves=${r.moves ? r.moves.length : '-'} nodes=${r.nodes}`);
   }
@@ -602,4 +760,4 @@ function main(): void {
 
 if (process.argv[1] && process.argv[1].endsWith('main.ts')) main();
 
-export { fromFacelets, applyMoves, MOVES, twistOf, twistToCo, flipOf, flipToEo, sliceOf, sliceToPos, permToCoord, coordToPerm, solveCube, T, sliceTwist, sliceFlip, cpSlice, epSlice };
+export { fromFacelets, applyMoves, MOVES, twistOf, twistToCo, flipOf, flipToEo, sliceOf, sliceToPos, permToCoord, coordToPerm, solveCube, solveCubeMulti, rotateFacelets, ROTATIONS, T, sliceTwist, sliceFlip, cpSlice, epSlice };

@@ -17,17 +17,18 @@ Node 22 (the grader runs Node 22), standard library only, no network. It reads `
 ## How it works
 
 - **Cubie model** — corner/edge permutation and orientation, with the six face turns as permutation tables.
-- **Phase 1** reaches the subgroup `<U,D,R2,L2,F2,B2>` (all cubies oriented, UD-slice edges in the slice). Coordinates: corner twist (2187), edge flip (2048), slice positions (495), pruned by joint breadth-first tables `(slice,twist)` and `(slice,flip)`.
+- **Phase 1** reaches the subgroup `<U,D,R2,L2,F2,B2>` (all cubies oriented, UD-slice edges in the slice). Coordinates: corner twist (2187), edge flip (2048), slice positions (495), pruned by joint breadth-first tables `(slice,twist)`, `(slice,flip)` and `(twist,flip)`, plus a corner-permutation distance bound that prunes branches which cannot beat the incumbent.
 - **Phase 2** solves inside the subgroup. Coordinates: corner permutation (40320), UD-edge permutation (40320), slice-edge permutation (24), pruned by joint tables `(cornerperm,sliceperm)` and `(edgeperm,sliceperm)`.
-- **Search** — iterative deepening over the phase-1 depth, trying phase 2 at increasing length, keeping the shortest solution found until the fixed node budget (300M nodes for the set) is spent. Move order follows the canonical rule (no face twice running; opposite faces only in the order U D, R L, F B), which removes commutative duplicates.
-- **Budgeting** — a first pass solves every cube, then the remaining budget is spent shortening the longest solutions. Every cube is always answered in valid format.
+- **Search** — iterative deepening over the phase-1 depth, trying phase 2 at increasing length, keeping the shortest solution found until the fixed node budget is spent. Move order follows the canonical rule (no face twice running; opposite faces only in the order U D, R L, F B), which removes commutative duplicates.
+- **Six axes** — the cube is solved from all six orientations (each face as U) and the shortest solution wins. A different axis has a different two-phase optimum, typically 1–2 moves shorter than a single axis. Orientations share the incumbent length, so later ones only hunt for strictly shorter solutions; the first orientation gets 10M nodes, later ones 8M each.
+- **Budgeting** — fixed node budgets per orientation (never the wall clock), so two runs write byte-identical output. Whole set runs in ~28 s locally (limit 60 s). Every cube is always answered in valid format.
 
 ## Practice-set results (10 cubes, kit scorer)
 
 | | moves (avg) | score (of 1,000,000) |
 |---|---|---|
 | House baseline (two-phase 1.0.0) | 21.6 | 585,405 |
-| This solver (30M nodes/cube) | 19.7 | 667,388 |
-| This solver (5M nodes/cube) | 20.4 | 636,474 |
+| This solver (v1, single axis, 30M nodes/cube) | 19.7 | 667,388 |
+| This solver (v2, six axes, 10M + 5×8M nodes/cube) | 19.2 | 692,470 |
 
 Full per-cube numbers are in `BUILD_REPORT.md` (kept outside the repo).
